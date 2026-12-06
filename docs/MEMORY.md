@@ -57,7 +57,7 @@ Eight layered modules + `health` (flat). Detail in [ARCHITECTURE.md](./ARCHITECT
 
 ## 5. Technology Stack
 
-NestJS 11 · TypeScript 5.9 · Prisma 7.3 (`prisma-client` generator → `generated/prisma`, `@prisma/adapter-pg`) · PostgreSQL 15 · zod 4 (env) · class-validator · helmet · Swagger + Scalar · Jest 29 · pnpm 8.15.5 · Node 22 · Docker · GCP Cloud Run (deploy on push to `main`).
+NestJS 11 · TypeScript 5.9 · Prisma 7.3 (`prisma-client` generator → `generated/prisma`, `@prisma/adapter-pg`) · PostgreSQL 15 · zod 4 (env) · class-validator · helmet · Swagger + Scalar · Jest 29 · pnpm 8.15.5 · Node 22 · Docker · a VPS behind Cloudflare since 2026-11 (`api-backoffice.allva.com.br`); the Cloud Run deploy is disabled (GCP on stand-by).
 
 ---
 
@@ -126,11 +126,12 @@ NestJS 11 · TypeScript 5.9 · Prisma 7.3 (`prisma-client` generator → `genera
 
 - `[DECISION]` **Own database**, separate migration history. Sharing `_prisma_migrations` with the product would make `migrate dev` in one repo ask for a reset because of the other.
 - `[DECISION]` CI applies migrations with `migrate deploy` (never `db push`) to a clean Postgres and fails if `prisma migrate diff` finds drift.
+- `[DECISION]` (2026-11-05) **The GCP deploy is disabled, kept for a return to GCP.** The GCP project was cancelled (2026-11-03) and the service runs on a VPS behind Cloudflare, whose deploy is not versioned here `[VERIFY]`. `deploy.yml` has no `push` trigger and its job runs only with the repository variable `GCP_DEPLOY_ENABLED=true`. The two entries below describe it as written.
 - `[DECISION]` **Deploy runs on push to `main` (and `workflow_dispatch`), with everything named for the backoffice.** It was manual-only from 2026-09-23 because `deploy.yml` had been copied from `allva-api` pointing to the product service, image and `DATABASE_URL`: a push would have **replaced the product backend** and run these migrations on the customer database. The trigger came back (2026-10-20) once every target was the backoffice's own: service `allva-backoffice-api`, job `allva-backoffice-api-migrate`, image `allva/backoffice-api`, runtime SA `allva-backoffice-api@`, secrets `BACKOFFICE_DATABASE_URL` / `BACKOFFICE_ALLVA_API_URL`. **Never point any of these back at `allva-backend`, `allva/backend` or `DATABASE_URL`.**
 - `[DECISION]` GCP resources are created by `scripts/gcp/provision.sh` (idempotent; never regenerates the DB password if the secret already has a version). The database is a **separate database** (`allva_backoffice_db`, own user) on the Cloud SQL instance `allva-postgres-staging` `[VERIFY]` — a dedicated instance is the alternative if hard isolation or independent maintenance windows are wanted (`CLOUDSQL_INSTANCE=...` in the script). Reaches the instance by private IP through the VPC, like `allva-api`.
 - `[DECISION]` **No custom domain**: the Cloud Run `*.run.app` URL is the official one; the deploy prints it in the run summary and smoke-tests `GET /api/v1/health` (database only) after each deploy.
 - `[DECISION]` GitHub auth is Workload Identity Federation with the **same** deploy service account and provider as `allva-api`; this repo only needs its own copy of the secrets `GCP_WIF_PROVIDER` and `GCP_DEPLOY_SERVICE_ACCOUNT`, and the provider/SA must trust `Dikizeko-Oliveira/allva-backoffice-api`. The provider (`github-pool/github-provider`) filters by **`repository_id`**, not by name: every new repo that deploys needs its numeric id appended to the attribute condition (never replaced — the existing ids belong to the other Allva repos), plus a `workloadIdentityUser` binding on `github-deployer@`. A missing id fails as `unauthorized_client: rejected by the attribute condition`.
-- `[VERIFY]` The first migration on Cloud SQL PostgreSQL 15 runs as a non-superuser (`allva_backoffice`); if it fails with `permission denied for schema public`, grant `ALL ON SCHEMA public` on `allva_backoffice_db` to that user as `postgres`. Not yet exercised against Cloud SQL (verified locally against Postgres 15 with the production image).
+- ~~`[VERIFY]` First migration on Cloud SQL as a non-superuser~~ — obsolete (2026-11-05, GAP-050): Cloud SQL was cancelled with the GCP project.
 - `[DECISION]` Health checks **only the own database**. `allva-api` down fails dependent routes with an explained `503`, but is no reason to take this instance out of rotation.
 - `[DECISION]` `configureApp` lives outside `main.ts` so tests can exercise the real request pipeline (a false `500` was once reported because a harness booted `AppModule` without the guard).
 
@@ -141,8 +142,11 @@ NestJS 11 · TypeScript 5.9 · Prisma 7.3 (`prisma-client` generator → `genera
 - Product calls run **as the operator** (their bearer). This service has no credential of its own and never acts with more power than whoever clicked.
 - `X-Correlation-Id` is honoured (≤ 200 chars) or generated, and propagated to `allva-api`.
 - `TRUSTED_PROXIES` is a trust boundary: it decides the IP the audit records. Prefer the address list form in production.
+- `[DECISION]` (2026-11-05, GAP-033) **The operator's IP comes from the panel, proven by a shared secret, and is passed on to `allva-api`.** Production is Vercel (panel BFF) → Cloudflare → this service, so `req.ip` alone is a Vercel egress shared by everyone. `verifiedClientIpMiddleware` (same code as `allva-api`) accepts `x-allva-client-ip` only with `x-allva-proxy-secret` = `TRUSTED_CLIENT_IP_SECRET` and strips both; `AllvaApiClient` then forwards the resolved IP with the same secret, so the product audit records the operator instead of this service. Verified against a stub `allva-api`: right secret → the operator's IP; wrong secret → this service's view of the caller. `[VERIFY]` The panel (`allva-backoffice-web`) does not send the headers yet (GAP-053).
 - Docs (`/docs`, `/docs-json`, `/scalar`) are off in production unless `DOCS_ENABLED=true`. Strict CSP on the JSON surface; CORS allowlist enforced only in production.
 - Validation pipe is `whitelist` + `forbidNonWhitelisted`: unknown fields are a `400 VALIDATION_ERROR`.
+
+- `[DECISION]` (2026-11-05, GAP-042) **Same dependency floor as `allva-api`, via `pnpm.overrides`** (no comments allowed in `package.json`, so the reason lives here): `multer ≥ 2.5`, `path-to-regexp ≥ 8.4`, `proxy-addr ≥ 2.0.8` (critical; it is what `req.ip`, the throttle and the audit `ip` run on), `qs ≥ 6.16`, `body-parser ≥ 2.4`, `lodash ≥ 4.18`; `@nestjs/{common,core,platform-express,testing}` on the same line as the API (11.1.29); `zod` 4.6.7. The API had these since the October security audit (SEC-03) and they never reached this repo, while both services run on the same VPS. `pnpm audit --prod`: 1 critical + 42 high → 0 critical, 30 high, none on the HTTP path (the rest is the Prisma and Nest CLIs). When the API raises a floor, raise it here too.
 
 ---
 
@@ -184,7 +188,7 @@ NestJS 11 · TypeScript 5.9 · Prisma 7.3 (`prisma-client` generator → `genera
 - Alert rule `source`, `threshold` and `quietHours` are stored unvalidated (nothing evaluates them yet).
 - Several saved views may be `isDefault` on the same screen.
 - Introspection cache is per process (not shared across instances).
-- `PrismaService` uses SSL with `rejectUnauthorized: false` for any non-`localhost` URL.
+- `PrismaService` uses SSL only when `DATABASE_SSL=true`, and then **verifies** the certificate (`rejectUnauthorized: true`). It used to say `rejectUnauthorized: false` for any non-`localhost` URL; corrected 2026-11-05 (GAP-050). With the database on another host, set `DATABASE_SSL=true` or put `sslmode` in the URL.
 - `PLATFORM_PERMISSIONS` is synced with `allva-api` by hand.
 - `pnpm lint` / `lint:ci` cover `src/` only, not `test/`.
 

@@ -1,11 +1,18 @@
-import { BadRequestException, ValidationPipe } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { join } from 'path';
 
 import { CORRELATION_ID_HEADER } from './shared/infrastructure/context/correlation-id.middleware';
-import { parseTrustProxySetting } from './shared/infrastructure/http/client-ip';
+import {
+  parseTrustProxySetting,
+  verifiedClientIpMiddleware,
+} from './shared/infrastructure/http/client-ip';
 import { GlobalExceptionFilter } from './shared/infrastructure/http/filters/global-exception.filter';
 
 // Swagger UI / scalar serve inline scripts+styles, so the strict API CSP is
@@ -40,6 +47,9 @@ export function configureApp(app: NestExpressApplication): void {
    * addresses in production.
    */
   app.set('trust proxy', parseTrustProxySetting(process.env.TRUSTED_PROXIES));
+  // O IP do operador que o BFF do painel declara, provado por segredo
+  // (GAP-033) — o mesmo mecanismo do `allva-api`. Antes de tudo que lê IP.
+  app.use(verifiedClientIpMiddleware(process.env.TRUSTED_CLIENT_IP_SECRET));
 
   setupSecurityHeaders(app);
   setupCors(app);
@@ -99,7 +109,16 @@ function setupCors(app: NestExpressApplication) {
       // Outside production we stay permissive to ease local/preview work.
       if (!isProduction) return callback(null, true);
       if (allowlist.includes(origin)) return callback(null, true);
-      return callback(new Error('Origin not allowed by CORS'));
+      // Recusa com `ForbiddenException`, como o `allva-api` (GAP-049): um
+      // `Error` comum virava 500 e um ERROR no log por `Origin` forjado. E não
+      // `callback(null, false)`, que só omite os headers CORS e deixa uma
+      // requisição "simples" de origem alheia chegar ao handler.
+      return callback(
+        new ForbiddenException({
+          code: 'CORS_ORIGIN_NOT_ALLOWED',
+          message: 'Origin not allowed by CORS',
+        }),
+      );
     },
     credentials: true,
     methods: 'GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS',

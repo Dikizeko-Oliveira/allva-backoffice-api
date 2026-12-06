@@ -8,6 +8,10 @@ export type RequestContextStore = {
    * backoffice-web to the calls this service makes to `allva-api`.
    */
   correlationId?: string;
+  /** O IP do operador, já resolvido (GAP-033), para repassar ao `allva-api`. */
+  clientIp?: string;
+  /** O `User-Agent` da requisição, para a trilha de auditoria (GAP-046). */
+  userAgent?: string;
 };
 
 /**
@@ -29,5 +33,12 @@ export class RequestContextService {
   /** The correlation id of the current request, or undefined outside one. */
   getCorrelationId(): string | undefined {
     return this.storage.getStore()?.correlationId;
+  }
+  getClientIp(): string | undefined {
+    return this.storage.getStore()?.clientIp;
+  }
+
+  getUserAgent(): string | undefined {
+    return this.storage.getStore()?.userAgent;
   }
 }

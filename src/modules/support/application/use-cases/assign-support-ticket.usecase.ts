@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { BackofficeAuditLogService } from 'src/modules/audit/application/backoffice-audit-log.service';
 import { assertPlatformPermission } from 'src/modules/auth/application/platform-authorization';
 import type { Operator } from 'src/modules/auth/domain/entities';
@@ -10,11 +10,6 @@ import {
 import { AssignSupportTicketInputDto, SupportTicketOutputDto } from '../dtos';
 import { TicketSlaTrackerService } from '../services/ticket-sla-tracker.service';
 
-export type RequestOrigin = {
-  ip?: string | null;
-  userAgent?: string | null;
-};
-
 /**
  * Atribui (ou desatribui) um chamado.
  *
@@ -24,9 +19,15 @@ export type RequestOrigin = {
  *
  * Repassar um chamado que já tinha dono exige motivo. Assumir um chamado
  * livre, ou reatribuir ao mesmo operador, não.
+ *
+ * O motivo é decidido sobre o responsável lido **antes** do `assign`; se ele
+ * mudou nesse intervalo, o produto não tem como recusar — falta a ele uma
+ * atribuição condicional ao responsável esperado (GAP-045, parte em aberto).
  */
 @Injectable()
 export class AssignSupportTicketUseCase {
+  private readonly logger = new Logger(AssignSupportTicketUseCase.name);
+
   constructor(
     private readonly ticketsGateway: SupportTicketsGatewayInterface,
     private readonly assignmentEventsRepository: TicketAssignmentEventsRepositoryInterface,
@@ -38,7 +39,6 @@ export class AssignSupportTicketUseCase {
     operator: Operator,
     ticketId: string,
     input: AssignSupportTicketInputDto,
-    origin: RequestOrigin = {},
   ): Promise<SupportTicketOutputDto> {
     assertPlatformPermission(operator, 'support:manage');
 
@@ -62,18 +62,9 @@ export class AssignSupportTicketUseCase {
       toOperatorId,
     );
 
-    await this.assignmentEventsRepository.save(
-      TicketAssignmentEvent.create({
-        ticketId,
-        fromOperatorId,
-        toOperatorId,
-        actorId: operator.id,
-        reason,
-      }),
-    );
-
-    const [output] = await this.slaTracker.track([updated]);
-
+    // A atribuição já valeu no produto. A auditoria vem primeiro porque nunca
+    // falha a operação e guarda de → para e o motivo: se a gravação local
+    // seguinte cair, é ela (e o log abaixo) o rastro recuperável (GAP-045).
     await this.audit.record({
       actor: operator,
       action: 'support.ticket.assigned',
@@ -82,10 +73,27 @@ export class AssignSupportTicketUseCase {
       before: { assigneeId: fromOperatorId },
       after: { assigneeId: toOperatorId },
       reason,
-      ip: origin.ip,
-      userAgent: origin.userAgent,
     });
 
-    return output;
+    try {
+      await this.assignmentEventsRepository.save(
+        TicketAssignmentEvent.create({
+          ticketId,
+          fromOperatorId,
+          toOperatorId,
+          actorId: operator.id,
+          reason,
+        }),
+      );
+
+      const [output] = await this.slaTracker.track([updated]);
+      return output;
+    } catch (error) {
+      this.logger.error(
+        `support.assignment_local_write_failed ticketId=${ticketId} from=${fromOperatorId ?? '-'} to=${toOperatorId ?? '-'} actorId=${operator.id}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw error;
+    }
   }
 }
